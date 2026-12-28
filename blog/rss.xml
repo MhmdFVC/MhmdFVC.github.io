@@ -5,6 +5,13 @@
         <link>https://mhmdfvc.github.io/blog</link>
         <description>Mhmd's GitHub blog.</description>
         <item>
+            <title>Engineering ACE in GTA: Vice City via Stack Underflow (with analysis)</title>
+            <link>https://mhmdfvc.github.io/blog/20261227</link>
+            <guid>https://mhmdfvc.github.io/blog/20261227</guid>
+            <pubDate>Mon, 27 Dec 2026 23:00:00 GMT</pubDate>
+            <description>My own exploration of the VC ACE trick.</description>
+        </item>
+        <item>
             <title>Fixing an Edge Case in GTA Vice City (JP)'s No-CD Crack</title>
             <link>https://mhmdfvc.github.io/blog/20261026</link>
             <guid>https://mhmdfvc.github.io/blog/20261026</guid>

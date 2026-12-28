@@ -1,0 +1,233 @@
+<html>
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Engineering ACE in GTA: Vice City via Stack Underflow (with analysis)</title>
+    <link href="../style.css" rel="stylesheet" type="text/css" />
+  </head>
+
+<body class="blogpage">
+	<div class="blogtitle">
+		<h1>Engineering ACE in GTA: Vice City via Stack Underflow (with analysis)</h1>
+		<h4>December 27, 2026</h4>
+	</div>
+	
+	<div class="blogtext">
+		Note: the following information is entirely for educational purposes only.<br>
+		
+		<h2>Table of Contents</h2>
+		<b>Intro</b><br>
+		<b><a href="20261227.html#ssu">The exploit—script stack underflow (SSU)</a></b><br>
+		<div style="text-indent:32px"><a href="20261227.html#how-to-ssu">How to actually perform SSU</a></div>
+		<div style="text-indent:32px"><a href="20261227.html#jmp-to-mp3">Jumping to a large buffer of user-defined data</a></div>
+		<b><a href="20261227.html#mp3">Setting up the MP3 payload</a></b><br>
+		<div style="text-indent:32px"><a href="20261227.html#mp3-header">Header</a></div>
+		<div style="text-indent:32px"><a href="20261227.html#nop-slide">NOP Slide</a></div>
+		<div style="text-indent:32px"><a href="20261227.html#payload">Payload</a></div>
+		<b><a href="20261227.html#ace">ACE</a></b><br>
+		<div style="text-indent:32px"><a href="20261227.html#volatile-stub">Executing just the volatile stub</a></div>
+		<div style="text-indent:32px"><a href="20261227.html#virtualprotect">Altering the .text section</a></div>
+		<b><a href="20261227.html#conclusion">Conclusions (and how the exploit could’ve been prevented at each stage)</a></b>
+		
+	<h1>Intro</h1>
+		<p>Having been a part of the GTA: Vice City speedrunning community for nearly 13 years now, I have known for quite a while that there was a method to perform arbitrary code execution (ACE) purely from inside the game itself. However, I never learned how it quite worked nor tried it out for myself. But now that I’ve realized that I want to take my expertise in computing and cybersecurity towards hacking, binary analysis, and reverse engineering—things I had already been doing for various passion projects over the years—I decided that this would be a good way to test my knowledge.</p>
+		
+	<h1 id="ssu">The exploit—script stack underflow (SSU)</h1>
+		<p>The key component that allows us to pull off ACE is SSU, which stands for Script Stack Underflow. Let’s talk about what this “stack” is.</p>
+
+		<p>The in-game mission script employs function calls just like common programming languages do. Upon calling a function, the return address for the instruction pointer to be set to upon returning from the function is stored in a “stack” array. This array is only initialized with a size of 6 elements, but interestingly, the index variable for the stack is an unsigned 16-bit integer, meaning that its maximum value is 65,535 and that it does not support negative numbers. And it turns out there is no check on the value of this “stack pointer”, so if more return statements are executed than there were function calls to begin with, the stack pointer underflows to become 65,535. In this scenario, the next “return” instruction will set the instruction pointer to whatever value is present all the way at the theoretical top of the stack. What could that be?</p>
+
+		<p>One first needs to understand where the call stack is even located. In VC, many scripts run concurrently as threads. These scripts perform different functions, such as keeping track of bus schedules or help text, or it could simply be the mission the player is on. Also, each script gets its own function call stack, which holds 4-byte return values (these values are byte offsets into the master script file). Mission scripts are loaded into a 128-element array “growing down”; that is, the first script is loaded in at array 127, then 126, etc. So performing SSU on mission scripts loaded in at different array indices will result in the value at different addresses being used as return values, each one being located (65535 * 4) bytes offset from the base of the call stack.</p>
+
+		<p>By a very lucky coincidence, one of these “SSU-able” variables—the one for the mission loaded in at script index 67—is easily manipulatable: a timer used for spawning a tool store shopkeeper. It has the following properties:</p>
+		<ul>
+			<li>This timer value is constantly updated when you are within the spawn radius of a tool store clerk, but stops once you leave that area. (The timer is still ticking but the value in this variable is frozen; re-entering the zone will display the updated value)
+			<li>Triggering the shop’s alarm will reset the timer once the radius has been left. In order to jump to any interesting scripts, the return value needs to be over 40,000 or so, and fortunately the clerk timer is measured in milliseconds, requiring precision but being on a relatively reasonable timescale.
+		</ul>
+		
+	<h2 id="how-to-ssu">How to actually perform SSU</h2>
+	<h3>Shifting which script array index the active mission is loaded into</h3>
+		<p>The game initially has 51 scripts loaded, so we can think of this as meaning that any mission started is loaded into index 127-51=76<sup>1</sup>. So we somehow need to fill 9 slots with scripts that stay in those slots permanently, such that a new script will always be loaded at index 67 instead.</p>
+
+		<p>This can be achieved by manipulating the “is on mission” flag to start the same mission 10 times<sup>2</sup>. Then, after cancelling or completing that 10x-started mission, the next mission started will be loaded at index 67.</p>
+		
+		<p style="font-size:11px">1 - There is a case in which this isn’t technically true, but I won’t get into that here; it does not impact this process.<br>
+		2 - How this bug can be performed is also outside of the scope of this document.</p>
+		
+	<h3>Executing the SSU</h3>
+		<p>This bug does not occur “naturally” in the vanilla game script, so a method of safely jumping into some function calls (without actually calling them) to abuse their return statements is needed.</p>
+
+		<p>This can be achieved by launching a mission while already on another mission. Doing this causes the second mission to be loaded in over the first mission, retaining the original instruction pointer (IP) offset into the script; this can be used to skip past parts of a mission. If the IP happens not to be aligned with an instruction in the newly-loaded mission, chances are the game will crash. Even if it is aligned, it may crash due to other causes.</p>
+
+		<p>Furthermore, for SSU purposes, there need to be more function calls in the second mission than in the first mission. This is, of course, because we need to execute more returns than there were calls.</p>
+
+		<p>Starting the Taxi Driver side-mission while purchasing a safehouse satisfies this condition without a game crash; purchasing a safehouse launches a script showing a short scene of the newly-acquired property, and no subroutines are called. On the other hand, Taxi Driver, like many other missions, immediately calls a subroutine for its main mission body (where returning from it via ending the mission leads to the mission cleanup routine). So by doing this, the main body of Taxi Driver is entered without actually doing a function call, but cancelling the mission will execute a return statement. Perfect.</p>
+
+		<p>Now that we know all the prerequisites for performing an arbitrary jump in the script interpreter, let’s see how to jump to a nice big area that we can fill with arbitrary script bytecode.</p>
+		
+	<h2 id="jmp-to-mp3">Jumping to a large buffer of user-defined data</h2>
+		<p>Vice City on Windows provides a feature for players to have their own custom radio station which plays MP3 files in the game’s “mp3” folder. By listening to one such MP3 file in the game, opening it in a hex editor, and searching for some of its data in memory, one can easily find that it gets loaded into a 4096-byte buffer at address 0x211507F0, in the Miles Sound System DLL module. Since only this much data from the MP3 gets loaded in at once, that is the size limit for a “malicious” MP3 without introducing complications.</p>
+
+		<p>To correctly set the variable that would be used to jump the script execution to this area, one needs to understand the relativity to which it is jumping. The active script gets loaded in at 0x821280, so doing the math with our nice buffer, we find that the offset needs to be 0x211507F0-0x821280=0x2092F570, or 546,502,000, or 151 hours 48 minutes and 22 seconds, which is the amount of time needed on the tool store shopkeeper respawn timer. There is around 4 seconds of leeway owing to the size of the buffer (4096 bytes = 4096 milliseconds), but we want to land somewhere in the middle to avoid a machine code payload residing at the start of the file, and to ensure that all of the script payload at the end of the file is executed.</p>
+		
+	<h1 id="mp3">Setting up the MP3 payload</h1>
+	<h2 id="mp3-header">Header</h2>
+		<p>Firstly, we need an MP3 header so that the game will obligingly let us “play” the file on the in-game MP3 player. Most of the header’s fields can probably just be anything, but here’s one that I set up and the breakdown.</p>
+		<table class="borderless">
+			<tr><td>11111111 111</td><td>Frame alignment</td></tr>
+			<tr><td>11</td><td>MPEG-1</td></tr>
+			<tr><td>01</td><td>MP3</td></tr>
+			<tr><td>0</td><td>No checksum</td></tr>
+			<tr><td>1110</td><td>320kbps</td></tr>
+			<tr><td>10</td><td>32khz</td></tr>
+			<tr><td>0</td><td>No padding byte</td></tr>
+			<tr><td>0</td><td>Custom bit (n/a)</td></tr>
+			<tr><td>11</td><td>Mono</td></tr>
+			<tr><td>00</td><td>Mode extension for joint stereo (off)</td></tr>
+			<tr><td>0</td><td>No copyright</td></tr>
+			<tr><td>1</td><td>Original media</td></tr>
+			<tr><td>00</td><td>Type of de-emphasis required (n/a)</td></tr>
+		</table>
+
+			<p>This gives us a header of 11111111 11111010 11101000 11000100 → FF FA E8 C4. The exact settings used here likely don’t matter at all, since the same amount of data gets loaded into the in-game buffer anyway.</p>
+			
+	<h2 id="nop-slide">NOP slide</h2>
+		<p>In order to make setting the clerk timer value easier and not millisecond-perfect, some padding in the form of a “NOP slide” is required. This will consist of a field of instructions that won’t do anything interesting when executed as intended, nor will crash the game if the script’s instruction pointer (IP) is misaligned. Each script instruction is two bytes, and we need to make sure the IP does get realigned by the time it reaches the real payload.</p>
+ 
+		<p>To this end, the “NOP slide” field will consist of a field of 0000 opcodes (NOP); this opcode is read correctly no matter how the IP is aligned. In order to align the IP at the end of the field of NOPs though, a three-byte instruction that matches the following criteria is needed:</p>
+		<ul>
+			<li><b>IP is aligned with the start of the instruction:</b> the instruction is executed and nothing interesting happens. Good.
+			<li><b>IP is not aligned with the start of the instruction:</b> the interpreter finds bytes 00 XX (where XX is the lower byte of the three-byte final NOP-slide instruction), corresponding to opcode XX00, which must be invalid to be treated as a NOP. Then the final two bytes of the three-byte instruction (YY ZZ) are read and interpreted as opcode ZZYY. This opcode must also be invalid.
+		</ul>
+		
+		<p>To get an instruction that is more than just its two-byte opcode, it must take a parameter. In SCM bytecode, each parameter is preceded by a byte which indicates the datatype; by setting this byte to 00 or anything greater than 06 (<a target="_blank" href="https://www.grandtheftwiki.com/Mission_Scripting_(Overview)#Data_types">ref</a>), it will not be a valid data type and so our parameter is null, meaning the instruction is done in three bytes.</p>
+
+		<p>We still need to make sure that an opcode starting with this byte will be invalid though. Valid opcodes only go up to 05xx (ref: <a target="_blank" href="https://gtamods.com/wiki/List_of_opcodes">list of opcodes</a>), and the first 0 is changed to an 8 for negated instructions (which is to say the most significant bit is set). Anything that starts with a number other than 0 or 8 is clearly invalid, as is anything starting with 06-0F.</p>
+
+		<p>For instance, we can use opcode <a target="_blank" href="https://gtamods.com/wiki/0248">8248</a> (NOT model_loaded), with FF for its datatype byte. In bytecode this will look like 48 82 FF.</p>
+		<ul>
+			<li>With an aligned IP, since it is just a conditional statement that doesn’t even take a parameter, the instruction does nothing. Good.
+			<li>With a misaligned IP, opcodes 4800 and FF82 are executed, both of which are invalid and treated like NOPs, so nothing happens and the IP ends up aligned with the end of the intended instruction. Good.
+		</ul>
+	
+	<h2 id="payload">Payload</h2>
+		<p>We need to make something interesting happen after all that. This is arbitrary script execution (ASE). To be clear, no arbitrary machine code is actually going to be executed just yet, but certain script instruction opcodes can be used to write arbitrary code that can later be executed. These opcodes are:</p>
+		<ul>
+			<li><a target="_blank" href="https://gtamods.com/wiki/042E">042E</a>, for setting a new low record stat, such as for races. Therefore it will only work if the new value is less than the old value, unless the previous value was 0.
+			<li><a target="_blank" href="https://gtamods.com/wiki/042F">042F</a>, for setting a new high score stat, such as for the shooting range challenge. Therefore it will only work if the new value is greater than the old value, unless the previous value was 0.
+		</ul>
+
+		<p>These opcodes take the “stat index” as a parameter. All script variables, including stats, are stored as 4-byte variables. So this stat index is just a multiplier of a 4-byte offset into the block of stat variables, whose base is <b>0x974B80</b>. What this means is that we can use any “stat index” we want to perform arbitrary writes to anywhere writable in memory. All that’s needed is to run the following formula:</p>
+		<img src="20261227/formula.png">
+		<p>(Ensuring that the hex calculator being used is on 32-bit mode so any underflows start from FFFFFFFF—this is a 32-bit game)</p>
+		
+		<p>For example, to write <b style="color:orange">1256AB</b> to address 501020, we calculate a “stat index” of 501020 - 974B80 = FFB8C4A0, /4 = <b style="color:purple">FFEE3128</b>. The data type for our parameters will obviously both be 32-bit numbers, and for this we need to set the data type byte to <b style="color:blue">01</b>. So the instruction (assuming the new value is larger, requiring opcode <b style="color:red">042F</b>) will look like: <b style="color:red">2F 04</b> <b style="color:blue">01</b> <b style="color:purple">28 31 EE FF</b> <b style="color:blue">01</b> <b style="color:orange">AB 56 12 00</b></p>
+		
+	<h3>vtable editing</h3>
+		<p>The .text section—the section of the Windows exe file containing the actual executable code—is not writable in memory once the program has loaded. In order to actually execute arbitrary machine code here, some other method of redirecting the control flow is needed.</p>
+
+		<p>I knew from experience playing the game that there must be an array holding pointers to two “personal” vehicles, meaning the two most recent vehicles the player has entered. These are prevented from being despawned as easily as random traffic is. With some testing and memory scanning, I was able to find out where this array was, and inspect the addresses being pointed to, which must be vehicle objects. The first four bytes would be where the virtual function table (vtable) pointer would be, and indeed, following it led to a field of pointers to various functions. 
+			
+		<p>Spoofing the vtable may have worked, but without any mechanism for dereferencing the pointers to the vehicle objects using the game's script engine alone, it would be tedious to repeat the exploit. Luckily, this vtable is located in .data, a writeable section, so simply altering the table was the way to go.</p>
+
+		<p>In order to ensure a vtable hijack can be tested, a function that is executed constantly (every frame) is preferable. After setting breakpoints on the various functions pointed to in the vtable, I found one that was executing every frame; this would be my target. Now to engineer the ASE to overwrite the pointer to that function.</p>
+
+		<p>We can program the stub to redirect control to within the MP3 file as well for convenience. So, say, immediately after the header, before the NOP slide. This will be at 0x211507F0 + 4 = 0x211507F4.</p>
+
+		<b>Target function pointer address:</b> 0x69ADB0<br>
+		<b>Value:</b> 0x593030<br>
+		<b>New value:</b> <b style="color:orange">0x211507F4</b><br>
+		<b>Data type:</b> 32-bit integer (<b style="color:blue">01</b>)<br>
+		<br>
+		<b>“Stat index”:</b> calculated as (69ADB0 - 974B80) / 4 = FFF4988C<br>
+		But when observing what memory was successfully altered to the new value, there was a discrepancy of 0x422A0 which did not surface when testing writes to other memory areas. I have not yet investigated the cause of this discrepancy.<br>
+		(69ADB0 - 974B80 - 422A0) / 4 = <b style="color:purple">FFF38FE4</b> ← this works. In unsigned terms it is larger than 0x593030, so try using opcode <b style="color:red">042F</b> first.<br>
+		<br>
+		Lastly, the active script should be terminated to prevent further unpredictable execution. This is opcode <b style="color:green">004E</b> and it takes no parameters.<br>
+		<br>
+		Final bytecode of arbitrary script to be run: <b style="color:red">2F 04</b> <b style="color:blue">01</b> <b style="color:purple">E4 8F F3 FF</b> <b style="color:blue">01</b> <b style="color:orange">F4 07 15 21</b> <b style="color:green">4E 00</b><br>
+
+	<h1 id="ace">ACE</h1>
+		<p>At this point, any sort of machine code can be run. I will cover some relatively harmless examples.</p>
+		
+	<h2 id="volatile-stub">Executing just the volatile stub</h2>
+		<p>By simply placing some code in here and returning control to the intended function, we can execute a “side effect” every frame. For instance, this constantly increases the player’s money:</p>
+		<table>
+			<tr><th>ASM</th><th>Bytecode</th><th>Pseudocode</th><th>Notes</th></tr>
+			<tr><td>add dword [0x94ADC8],1</td><td>83 05 C8 AD 94 00 01</td><td>money++</td><td>0x94ADC8 = player’s money. This increments it by 1.</td></tr>
+			<tr><td>push 0x593030</td><td>68 30 30 59 00</td><td>	</td><td>	</td></tr>
+			<tr><td>ret</td><td>C3</td><td>	</td><td>Continue by executing the original virtual function to avoid any issues.</td></tr>
+		</table>
+
+		<p>The only trouble is that as soon as the MP3 gets unloaded by changing the radio station or exiting the vehicle, some other “code” will get executed and almost certainly crash the game. So this is only suitable as a demonstration.</p>
+		
+	<h2 id="virtualprotect">Altering the .text section</h2>
+	<p>Let’s look at how one would alter the live code in the .text section in order to alter the game’s behavior. To accomplish this without an access violation crash, we need to use <a target="_blank" href="https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect">VirtualProtect</a>. Here is how to set that up.</p>
+		
+		<table>
+			<tr><th>ASM</th><th>Bytecode</th><th>Pseudocode</th><th>Notes</th></tr>
+			<tr><td>pushad</td><td>60</td><td></td><td>Store all registers from the game’s intended state</td></tr>
+			<tr><td>pushfd</td><td>9C</td><td>	</td><td>Store all flags from the game’s intended state</td></tr>
+			<tr><td>push 0x2115080F</td><td>68 0F 08 15 21</td><td>	</td><td>Address of “kernel32.dll” string, later in the mp3 file</td></tr>
+			<tr><td>call dword ptr [0x6F2464]</td><td>FF 15 64 24 6F 00</td><td>HMODULE kern32mod = <a target="_blank" href="https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulehandlea">GetModuleHandleA</a>("kernel32.dll")</td><td>Function address found by checking imports in the Symbols tab in x32dbg</td></tr>
+			<tr><td>push 0x2115081C</td><td>68 1C 08 15 21</td><td>	</td><td>Address of “VirtualProtect” string, later in the mp3 file</td></tr>
+			<tr><td>push eax</td><td>50</td><td>	</td><td>Passing the return value from GetModuleHandleA</td></tr>
+			<tr><td>call dword ptr [0x6F2488]</td><td>FF 15 88 24 6F 00</td><td><a target="_blank" href="https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getprocaddress">GetProcAddress</a>(kern32mod, "VirtualProtect")</td><td>Function address found by checking imports in the Symbols tab in x32dbg. Return value (location of VirtualProtect function) is stored in eax.</td></tr>
+			<tr><td>jmp +28</td><td>EB 1C</td><td>	</td><td>Jump past strings</td></tr>
+			<tr><td>	</td><td>kernel32.dll\0VirtualProtect\0</td><td>	</td><td>Two strings used in the code above, with null terminators</td></tr>
+			<tr><td>push eax</td><td>50</td><td>	</td><td>Storing the address of the VirtualProtect function for later</td></tr>
+			<tr><td>push 0x6DFFE0</td><td>68 E0 FF 6D 00</td><td>	</td><td>An unused area of memory to store the previous memory protection mode.</td></tr>
+			<tr><td>push 0x40</td><td>6A 40</td><td>	</td><td>The new memory protection mode (0x40 = RWX; <a target="_blank" href="https://learn.microsoft.com/en-us/windows/win32/Memory/memory-protection-constants#constants">ref</a>)</td></tr>
+			<tr><td>push 0x27D000</td><td>68 00 D0 27 00</td><td>	</td><td>Size of the .text section</td></tr>
+			<tr><td>push 0x401000</td><td>68 00 10 40 00</td><td>	</td><td>Start of the .text section</td></tr>
+			<tr><td>call eax</td><td>FF D0</td><td><a target="_blank" href="https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect">VirtualProtect</a>(0x401000, 0x27D000, PAGE_EXECUTE_READWRITE, 0x6DFFE0)</td><td>Now .text can be written to.</td></tr>
+		</table>
+		
+		<p>Now the code to alter any part of .text can be run.</p>
+		
+	<h3>Changing the behavior of a cheat code - turning into a cop magnet</h3>
+		<p>Here is one example. Vice City comes with many secret cheat codes which have varying effects. One amusing one is activated when “FANNYMAGNET” is typed, which causes female pedestrians to swarm around the player.</p>
+
+		<p>With some simple memory scanning, I was able to find the flag that indicates whether this cheat is active or not, and thereby the location of the function which implements its effects. One of the conditions is that the female pedestrian must meet a certain threshold of an internal “sexiness” stat in order to follow the player.</p>
+		<table>
+			<tr><th>ASM</th><th>Bytecode</th><th>Pseudocode</th><th>Notes</th></tr>
+			<tr><td>mov byte ptr [0x5091F4],0</td><td>C6 05 F4 91 50 00 00</td><td>sexinessThreshold = 0</td><td>Start by making things more egalitarian.</td></tr>
+			<tr><td>mov byte ptr [0x5091FD],6</td><td>C6 05 FD 91 50 00 06</td><td>pedType = COP</td><td>Set the target pedestrian type to cops. Pedestrian type is an enum, 6 equates to cops.</td></tr>
+			<tr><td>mov byte ptr [0xA10B5F],1</td><td>C6 05 5F 0B A1 00 01</td><td>fannyMagnetEnabled = true</td><td>Automatically enable the cheat's effects</td></tr>
+		</table>
+			
+		<p>After executing the exploit with this payload, police officers will swarm the player like fanboys and will not ever harm the player.</p>
+		
+	<h3>Closing out the x86 payload</h3>
+		<p>To clean up changes so that the game continues without any issues:</p>
+		<table>
+			<tr><th>ASM</th><th>Bytecode</th><th>Pseudocode</th><th>Notes</th></tr>
+			<tr><td>mov dword ptr [0x69ADB0],0x593030</td><td>C7 05 B0 AD 69 00 30 30 59 00</td><td>	</td><td>Restores the hijacked vtable pointer, assuming we only want to run this stub once</td></tr>
+			<tr><td>pop eax</td><td>58</td><td>	</td><td>Gets VirtualProtect back into eax (it was stored earlier)</td></tr>
+			<tr><td>push 0x6DFFE0</td><td>68 E0 FF 6D 00</td><td>	</td><td>An unused area of memory to store the previous memory protection mode.</td></tr>
+			<tr><td>push 0x20</td><td>6A 20</td><td>	</td><td>The new memory protection mode (0x20 = R-X; <a target="_blank" href="https://learn.microsoft.com/en-us/windows/win32/Memory/memory-protection-constants#constants">ref</a>)</td></tr>
+			<tr><td>push 0x27D000</td><td>68 00 D0 27 00</td><td>	</td><td>Size of the .text section</td></tr>
+			<tr><td>push 0x401000</td><td>68 00 10 40 00</td><td>	</td><td>Start of the .text section</td></tr>
+			<tr><td>call eax</td><td>FF D0</td><td><a target="_blank" href="https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect">VirtualProtect</a>(0x401000, 0x27D000, PAGE_EXECUTE_READ, 0x6DFFE0)</td><td>Now .text can no longer be written to.</td></tr>
+			<tr><td>popfd</td><td>9D</td><td>	</td><td>Restore CPU flags of the game’s intended state</td></tr>
+			<tr><td>popad</td><td>61</td><td>	</td><td>Restore registers of the game’s intended state</td></tr>
+			<tr><td></td><td></td><td>	</td><td>Any code that does not write to .text or needs the registers back to their original values can be placed here.</td></tr>
+			<tr><td>push 0x593030</td><td>68 30 30 59 00</td><td>	</td><td></td></tr>
+			<tr><td>ret</td><td>C3</td><td>	</td><td>Continue by executing the original virtual function to avoid any issues.</td></tr>
+		</table>
+		
+	<h1 id="conclusion">Conclusions (and how the exploit could’ve been prevented at each stage)</h1>
+		<p>It always amazes me that such complex chains can be engineered to perform ACE from within a video game. I am glad to have gone through it step-by-step to understand it thoroughly in one of my favorite games, and I learned some things in the process.</p>
+
+		<p>Finally, I would like to mention ways in which this exploit could’ve been fixed at each stage of this chain. It’s not that a patch needs to be developed for a 24-year-old game, but is more so an exercise for myself in not only identifying how to exploit a system, but how to fix those vulnerabilities.</p>
+		
+		<ol>
+			<b><li>Ensure the vtable is in read-only memory.</b> It is interesting that the vtable was in a writable section because from what I know, it tends to be located in a read-only section of memory. Perhaps the CodeWarrior compiler used by Rockstar North back in 2003 did not implement this security feature. Still, this does not prevent hijacking of pointers to the vtable, but it does prevent the easily-repeatable variant I demonstrated above.
+				
+			<b><li>Validate the value of the “stat index” on the record-setting script instructions.</b> This would prevent one from using these to perform arbitrary writes like was done to hijack the pointer in the vehicles vtable. For instance, if there are only 30 stats that exist, the function that defines the execution of these instructions could include this:	<img src="20261227/code1.png" style="border:1px solid black">
+				
+			<b><li>Validate the value of the stack pointer and instruction pointer when returning.</b> Ensuring that the value of the stack pointer isn’t 0 before executing a return should prevent any underflows. Additionally, the instruction pointer can be checked to see if it was pointed to anything that must be outside of the script area as an extra safeguard. The function defining script return behavior could include this: <img src="20261227/code2.png" style="border:1px solid black">
+		</ol>
+	</div>
+</body>
+</html>
